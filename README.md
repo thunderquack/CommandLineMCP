@@ -203,8 +203,9 @@ client returns `404`. If a running job has no result after its timeout plus a
 120-second grace period, a later poll marks it `Unknown`. Such jobs are never
 requeued; a late result may still be submitted while the job is `Unknown`.
 
-This API does not expose job creation or OAuth endpoints. Job creation and MCP
-integration are separate server work.
+The client HTTP API does not expose job creation or OAuth endpoints. Jobs are
+created through the MCP tools; OAuth is handled by the server's separate OAuth
+endpoints.
 
 ## Soft-delete a registered client
 
