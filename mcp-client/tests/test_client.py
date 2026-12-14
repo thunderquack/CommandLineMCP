@@ -5,9 +5,9 @@ import threading
 from unittest.mock import patch
 from pathlib import Path
 
-from commandline_mcp_client.cli import load_config
+from commandline_mcp_client.cli import load_config, single_instance_lock
 from commandline_mcp_client.client import ApiError, Heartbeat, Journal, Runner, RestartRequested, _valid_job, safe_server_endpoint
-from commandline_mcp_client.shells import ExecutionResult, PowerShellShell, create_shell
+from commandline_mcp_client.shells import ExecutionResult, PowerShellShell, PosixShell, create_shell
 
 
 class FakeApi:
@@ -42,6 +42,42 @@ class ClientTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.journal = Journal(Path(self.temp.name) / "state.sqlite3")
+
+    def test_single_instance_lock_reports_real_contention_and_releases(self):
+        path = Path(self.temp.name) / "client.lock"
+        with single_instance_lock(path):
+            with self.assertRaisesRegex(RuntimeError, "already holds"):
+                with single_instance_lock(path):
+                    self.fail("second lock acquisition should not succeed")
+        with single_instance_lock(path):
+            pass
+
+    def test_single_instance_lock_preserves_body_oserror_and_releases(self):
+        path = Path(self.temp.name) / "client.lock"
+        expected = OSError("body failure")
+        with self.assertRaises(OSError) as raised:
+            with single_instance_lock(path):
+                raise expected
+        self.assertIs(raised.exception, expected)
+        with single_instance_lock(path):
+            pass
+
+    def test_single_instance_lock_does_not_relabel_acquisition_io_error(self):
+        path = Path(self.temp.name) / "client.lock"
+        expected = OSError(5, "device error")
+        if os.name == "nt":
+            import msvcrt
+            module_name = "msvcrt"
+            function = "locking"
+        else:
+            import fcntl
+            module_name = "fcntl"
+            function = "flock"
+        with patch(f"{module_name}.{function}", side_effect=expected):
+            with self.assertRaises(OSError) as raised:
+                with single_instance_lock(path):
+                    self.fail("failed acquisition must not enter body")
+        self.assertIs(raised.exception, expected)
 
     def tearDown(self):
         self.journal.close()
@@ -187,6 +223,55 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(shell.calls, [("echo hello", ".", 10.0)])
         self.assertEqual(api.uploads[0][1], {"stdout": "héllo", "stderr": "", "exitCode": 0, "timedOut": False})
         self.assertEqual(self.journal.pending_results(), [])
+
+    def test_shell_launch_failures_are_results_for_bad_directory_and_missing_executable(self):
+        missing_directory = str(Path(self.temp.name) / "missing-directory")
+        result = PosixShell("sh").execute("ignored-command", missing_directory, 1)
+        self.assertEqual((result.stdout, result.exit_code, result.timed_out), ("", 1, False))
+        self.assertIn("working directory", result.stderr)
+        self.assertNotIn(missing_directory, result.stderr)
+        self.assertNotIn("ignored-command", result.stderr)
+        self.assertIn("errno=", result.stderr)
+
+        result = PosixShell("missing-shell-example").execute("ignored-command", self.temp.name, 1)
+        self.assertEqual((result.stdout, result.exit_code, result.timed_out), ("", 1, False))
+        self.assertIn("shell executable", result.stderr)
+        self.assertNotIn("missing-shell-example", result.stderr)
+        self.assertNotIn("ignored-command", result.stderr)
+
+    def test_launch_failure_uploads_and_does_not_block_next_job(self):
+        first = {**JOB, "workingDirectory": str(Path(self.temp.name) / "missing")}
+        second = {**JOB, "jobId": "job-2", "command": "echo second", "workingDirectory": self.temp.name}
+        api = FakeApi([first, second])
+        class SequencedShell:
+            calls = 0
+            def execute(inner_self, command, working_directory, timeout_seconds):
+                inner_self.calls += 1
+                if inner_self.calls == 1:
+                    return PosixShell("sh").execute(command, working_directory, timeout_seconds)
+                return ExecutionResult("second\n", "", 0)
+        runner = Runner(api, self.journal, SequencedShell())
+        runner.run_once()
+        self.assertEqual(self.journal.state("job-1"), "acknowledged")
+        self.assertEqual(api.uploads[0][1]["exitCode"], 1)
+        self.assertFalse(api.uploads[0][1]["timedOut"])
+        runner.run_once()
+        self.assertEqual(self.journal.state("job-2"), "acknowledged")
+        self.assertEqual(api.uploads[1][1]["stdout"].strip(), "second")
+
+    def test_post_launch_oserror_remains_unknown(self):
+        class StartedProcess:
+            pid = 123
+            returncode = None
+            def communicate(self, timeout=None):
+                raise OSError("communication failed after process started")
+
+        api = FakeApi([JOB])
+        runner = Runner(api, self.journal, PosixShell("sh"))
+        with patch("commandline_mcp_client.shells.subprocess.Popen", return_value=StartedProcess()):
+            runner.run_once()
+        self.assertEqual(self.journal.state("job-1"), "started")
+        self.assertEqual(api.uploads, [])
 
     def test_logs_job_lifecycle_without_command_or_output(self):
         api = FakeApi([{**JOB, "command": "secret-command"}])

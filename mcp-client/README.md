@@ -68,6 +68,14 @@ an error and retains the result in a local `conflict` state for review without
 retrying it or treating it as acknowledged. Only one process can use the same
 state file at a time.
 
+If the shell process cannot be created because its executable is unavailable or
+the requested working directory is invalid, the client stores and uploads a
+failed result with exit code `1`, empty stdout, and a short stderr explanation
+including the OS error code. It omits the command and local paths. The job is
+then acknowledged normally, so the client can poll and execute its next job.
+Errors after process creation remain unknown outcomes and are not uploaded as
+pre-launch failures.
+
 PowerShell 7 (pwsh.exe) is required and launched non-interactively with Unicode command encoding. Commands
 run with the client's full user permissions and are not filtered. On timeout,
 the client terminates the process tree on Windows and returns the output

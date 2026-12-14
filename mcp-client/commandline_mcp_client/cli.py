@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import _thread
+import errno
 import logging
 import os
 import signal
@@ -20,34 +21,54 @@ from .shells import create_shell
 def single_instance_lock(path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
     handle = path.open("a+b")
+    acquired = False
     try:
         if os.name == "nt":
             import msvcrt
-            handle.seek(0)
-            if handle.read(1) == b"":
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
                 handle.seek(0)
                 handle.write(b"0")
                 handle.flush()
             handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                if _is_lock_contention(exc):
+                    raise RuntimeError("another client process already holds this configuration lock") from exc
+                raise
         else:
             import fcntl
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if _is_lock_contention(exc):
+                    raise RuntimeError("another client process already holds this configuration lock") from exc
+                raise
+        acquired = True
         yield
-    except (OSError, BlockingIOError) as exc:
-        raise RuntimeError("another client process already holds this configuration lock") from exc
     finally:
         try:
-            if os.name == "nt":
-                import msvcrt
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        except OSError:
-            pass
-        handle.close()
+            if acquired:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        finally:
+            handle.close()
+
+
+def _is_lock_contention(exc: OSError) -> bool:
+    contention_errnos = {errno.EACCES, errno.EAGAIN, errno.EDEADLK}
+    if hasattr(errno, "EWOULDBLOCK"):
+        contention_errnos.add(errno.EWOULDBLOCK)
+    return exc.errno in contention_errnos or getattr(exc, "winerror", None) in {33, 36}
 
 
 def load_config(path: Path) -> ClientConfig:

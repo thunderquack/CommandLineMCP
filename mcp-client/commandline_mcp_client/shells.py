@@ -17,6 +17,22 @@ class ExecutionResult:
     timed_out: bool = False
 
 
+def _launch_failure(exc: OSError, working_directory: str) -> ExecutionResult:
+    """Describe a failed process creation without exposing command or local paths."""
+    winerror = getattr(exc, "winerror", None)
+    details = []
+    if exc.errno is not None:
+        details.append(f"errno={exc.errno}")
+    if winerror is not None:
+        details.append(f"winerror={winerror}")
+    codes = ", ".join(details) or "OS error"
+    if not os.path.isdir(working_directory):
+        reason = f"working directory is missing or not a directory ({codes})"
+    else:
+        reason = f"shell executable could not be started ({codes})"
+    return ExecutionResult("", f"Unable to start command: {reason}.", 1, False)
+
+
 class Shell(Protocol):
     def execute(self, command: str, working_directory: str, timeout_seconds: float) -> ExecutionResult: ...
 
@@ -31,15 +47,18 @@ class PowerShellShell:
         # EncodedCommand avoids quoting and preserves arbitrary Unicode commands.
         script = "$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n" + command
         encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
-        proc = subprocess.Popen(
-            [self.executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
-            cwd=working_directory,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0,
-            start_new_session=os.name != "nt",
-        )
+        try:
+            proc = subprocess.Popen(
+                [self.executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+                cwd=working_directory,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0,
+                start_new_session=os.name != "nt",
+            )
+        except OSError as exc:
+            return _launch_failure(exc, working_directory)
         try:
             out, err = proc.communicate(timeout=timeout_seconds)
             return ExecutionResult(out.decode("utf-8", errors="replace"), err.decode("utf-8", errors="replace"), proc.returncode)
@@ -69,13 +88,16 @@ class PosixShell:
         return ["-c", command]
 
     def execute(self, command: str, working_directory: str, timeout_seconds: float) -> ExecutionResult:
-        proc = subprocess.Popen(
-            [self.executable, *self.command_arguments(command)],
-            cwd=working_directory, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0,
-            start_new_session=os.name != "nt",
-        )
+        try:
+            proc = subprocess.Popen(
+                [self.executable, *self.command_arguments(command)],
+                cwd=working_directory, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0,
+                start_new_session=os.name != "nt",
+            )
+        except OSError as exc:
+            return _launch_failure(exc, working_directory)
         try:
             out, err = proc.communicate(timeout=timeout_seconds)
             return ExecutionResult(out.decode("utf-8", errors="replace"),

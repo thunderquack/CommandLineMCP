@@ -50,6 +50,36 @@ public sealed class ClientJobApiTests
     }
 
     [TestMethod]
+    public async Task FailedLaunchResultReleasesClientForNextJob()
+    {
+        using var fixture = new ApiFixture();
+        await fixture.InitializeAsync();
+        var nextId = await fixture.AddJobAsync("Get-Date", workingDirectory: null);
+        using var factory = fixture.CreateFactory();
+        using var http = factory.CreateClient();
+        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", fixture.Key);
+
+        var firstClaim = await http.PostAsJsonAsync("/api/client/jobs/poll", new { waitSeconds = 0 });
+        Assert.AreEqual(HttpStatusCode.OK, firstClaim.StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, (await http.PostAsJsonAsync(
+            $"/api/client/jobs/{fixture.JobId}/result",
+            new { stdout = "", stderr = "Unable to start command: working directory is missing (errno=2).", exitCode = 1, timedOut = false })).StatusCode);
+
+        var secondClaim = await http.PostAsJsonAsync("/api/client/jobs/poll", new { waitSeconds = 0 });
+        Assert.AreEqual(HttpStatusCode.OK, secondClaim.StatusCode);
+        var claimed = await secondClaim.Content.ReadFromJsonAsync<PollResponse>();
+        Assert.IsNotNull(claimed);
+        Assert.AreEqual(nextId, claimed.JobId);
+        Assert.AreEqual(HttpStatusCode.OK, (await http.PostAsJsonAsync(
+            $"/api/client/jobs/{nextId}/result",
+            new { stdout = "ok", stderr = "", exitCode = 0, timedOut = false })).StatusCode);
+
+        await using var verify = new CommandLineMcpDbContext(fixture.Options);
+        Assert.AreEqual(JobStatus.Failed, (await verify.Jobs.SingleAsync(j => j.Id == fixture.JobId)).Status);
+        Assert.AreEqual(JobStatus.Succeeded, (await verify.Jobs.SingleAsync(j => j.Id == nextId)).Status);
+    }
+
+    [TestMethod]
     public async Task PollIncludesSelectedShellForCommand()
     {
         using var fixture = new ApiFixture();
